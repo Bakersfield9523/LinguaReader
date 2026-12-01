@@ -509,9 +509,12 @@ const PDFCanvasViewer = memo(function PDFCanvasViewerInternal({
       compoundNorm[i] = normMatch(txt);
     }
 
-    // 生词标记索引（跳过已被 DB 高亮覆盖的词）
+    // 生词标记索引（只跳过已被 DB「底色高亮」覆盖的词）。
+    // ⚠️ 下划线(underline)不进 covered：它只画 2px 细线、不产生底色，
+    // 若把它计入会把同一批词上的生词标记底色一起吞掉，表现为「标记了却不显示高亮」。
     const covered = new Set<number>();
     for (const entry of hlEntries) {
+      if (entry.type === 'underline') continue;
       for (let i = entry.range[0]; i <= entry.range[1] && i < words.length; i++) covered.add(i);
     }
     const markedIndices: number[] = [];
@@ -533,15 +536,6 @@ const PDFCanvasViewer = memo(function PDFCanvasViewerInternal({
       }
       return out;
     };
-    const rangesForIndices = (indices: number[]): Range[] => {
-      const out: Range[] = [];
-      for (const i of indices) {
-        const r = wordIndexToRange(words[i]);
-        if (r) out.push(r);
-      }
-      return out;
-    };
-
     // 链接点击区域（两种模式都需写入 overlay 容器，pointer-events:auto）
     const viewport = viewportRef.current;
     const links = linkAnnotationsRef.current;
@@ -636,6 +630,23 @@ const PDFCanvasViewer = memo(function PDFCanvasViewerInternal({
       }
     };
 
+    // 生词标记的实体矩形兜底（4.4.32 修复）。
+    // 与 DB 底色高亮不同，pdf-mark 此前只走 CSS Highlight API：
+    // rangesForIndices() 里 wordIndexToRange() 返回 null 的词会被静默丢弃且无任何兜底，
+    // 一旦 TextLayer 的 itemIdx↔textDivs 映射错位/文本编码不一致，部分已标记词就完全不显示。
+    // 这里把映射到 span 失败的标记词收集起来，用与 fallback 路线一致的实体矩形补画。
+    const unmatchedMark: number[] = [];
+    const pushMarkRects = () => {
+      pushMergedSegments(unmatchedMark, (first, last) => {
+        const ov = wordOverflow(last.h);
+        const top = Math.round(first.y - ov.padTop);
+        const left = Math.round(first.x - ov.padLeft);
+        const width = Math.max(2, Math.round(last.x + last.w - first.x) + ov.padW);
+        const height = Math.max(6, Math.round(last.y + last.h - first.y) + ov.padH);
+        return `<div style="position:absolute;pointer-events:none;left:${left}px;top:${top}px;width:${width}px;height:${height}px;background:rgba(229,163,73,0.40);border-radius:2px;z-index:1;"></div>`;
+      });
+    };
+
     if (useHighlight) {
       // ── 路线 B：CSS Custom Highlight API 精确染色（零 side-bearing 缝隙，Koodo 效果）──
       // 仅负责"底色"类：background-color 是 Highlight API 稳定绘制的属性。
@@ -650,7 +661,13 @@ const PDFCanvasViewer = memo(function PDFCanvasViewerInternal({
         if (rs.length >= expected && expected > 0) hlRanges.push(...rs);
         else unmatchedHl.push(entry);
       }
-      const markRanges = rangesForIndices(markedIndices);
+      // 生词标记：逐词映射，映射到 span 失败的词不丢弃而是记入 unmatchedMark 走实体矩形兜底。
+      const markRanges: Range[] = [];
+      for (const i of markedIndices) {
+        const r = wordIndexToRange(words[i]);
+        if (r) markRanges.push(r);
+        else unmatchedMark.push(i);
+      }
       const sel = selRangeRef.current;
       const selRanges = sel ? rangesForRange(sel[0], sel[1]) : [];
       const HighlightCtor = (window as any).Highlight;
@@ -658,11 +675,12 @@ const PDFCanvasViewer = memo(function PDFCanvasViewerInternal({
       CSSany.highlights.set('pdf-mark', new HighlightCtor(...markRanges));
       CSSany.highlights.set('pdf-sel', new HighlightCtor(...selRanges));
       if (typeof window !== 'undefined' && (window as any).__pdfDebug !== false) {
-        console.log('[PDF overlay] highlight ranges: hl=%d mark=%d sel=%d', hlRanges.length, markRanges.length, selRanges.length);
+        console.log('[PDF overlay] highlight ranges: hl=%d mark=%d unmatchedMark=%d sel=%d', hlRanges.length, markRanges.length, unmatchedMark.length, selRanges.length);
       }
-      // 底色高亮由 CSS.highlights 显示；映射失败的部分 + 下划线 + 链接区写入 overlay DOM
+      // 底色高亮由 CSS.highlights 显示；映射失败的部分（高亮/生词标记） + 下划线 + 链接区写入 overlay DOM
       pushUnderlines();
       pushHighlightRects();
+      pushMarkRects();
       container.innerHTML = [...parts, ...linkParts].join('');
       return;
     }
