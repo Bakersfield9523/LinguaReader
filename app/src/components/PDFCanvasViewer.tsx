@@ -1138,7 +1138,15 @@ function buildBoxes(items: any[], viewport: pdfjs.PageViewport): WordBox[] {
     // 若不保留连字符，前半词会变成 "well"，compoundNorm 的续词判断（/[-]$/）失效，
     // 两段永远接不成 "well-known"，标记/高亮就整体丢失。这里把 item 末尾的连字符并入前半词。
     const itemEndsWithHyphen = HYPHEN_RE.test(item.rawStr.slice(-1));
-    for (const match of wordMatches) {
+    // ⚠️ 4.4.33 修复：joinsNext 只能标记 item 内「最后一个词」（真正紧邻行末连字符的那个）。
+    // 此前把 itemEndsWithHyphen 套给 item 内每个词：如 Tao《Analysis I》p18 的
+    // "the qualitative and quantitative behavior of these objects. Real analy-" 整条 item 以
+    // "analy-" 结尾，导致 qualitative / quantitative 等中间词全部 joinsNext=true，
+    // compoundNorm 被拼成 "quantitativebehavioroftheseobjectsrealanalysis"，
+    // 与标记词 "quantitative" 永远不匹配 → 部分已标记词不高亮。
+    const lastMatchIdx = wordMatches.length - 1;
+    for (let matchIdx = 0; matchIdx < wordMatches.length; matchIdx++) {
+      const match = wordMatches[matchIdx];
       const rawWord = match[0];
       const cleanStart = match.index!;
       const cleanEnd = cleanStart + rawWord.length;
@@ -1197,7 +1205,7 @@ function buildBoxes(items: any[], viewport: pdfjs.PageViewport): WordBox[] {
         itemIdx: item.spanIdx,
         rawStart,
         rawEnd,
-        joinsNext: itemEndsWithHyphen,
+        joinsNext: itemEndsWithHyphen && matchIdx === lastMatchIdx,
       });
     }
   }
