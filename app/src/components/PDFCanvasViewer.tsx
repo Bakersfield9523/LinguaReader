@@ -4,6 +4,7 @@ import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { HighlightDB } from '@/lib/db';
 import { fileDataToArrayBuffer } from '@/lib/fileParser';
 import { createDestPageResolver, createPdfDestAdapter } from '@/lib/pdfDest';
+import { extractContextSentence } from '@/lib/contextExtract';
 import { ZoomIn, ZoomOut, Maximize, ChevronLeft, ChevronRight } from 'lucide-react';
 import type { WordMarker } from '@/types';
 
@@ -31,6 +32,12 @@ interface WordBox {
   // 词在下一行续接。仅用于 compoundNorm / 选中文本续接判断，绝不进入 word.text，
   // 否则高亮文本会带上断词连字符（如 "doctrines-"）且视觉框会盖到行末连字符字形。
   joinsNext?: boolean;
+  // 语境重建用：本词与上一词之间、同一 text item 内的原始片段（含空格、标点、
+  // 以及 ∈ ∀ ∑ ∫ ≤ ≥ ≠ → ∞ 等数学符号）。WordBox.text 因词切分正则排除了
+  // \p{P}\p{S}，符号只剩在这些片段里，故语境文本必须用 pre/post 还原，
+  // 否则数学书语境会支离破碎。post 仅 item 内最后一个词持有。
+  pre?: string;
+  post?: string;
 }
 
 interface HlEntry {
@@ -1128,12 +1135,20 @@ function buildBoxes(items: any[], viewport: pdfjs.PageViewport): WordBox[] {
   // NOTE: sentence 字段在 buildBoxes 阶段留空，
   // 改为在选中时通过 extractSentenceAt() 基于视觉位置动态提取，
   // 彻底避免字符偏移量累计误差导致找到错误的上下文。
+  // 纯粹由符号 / 标点组成、无可词化内容的 textContent item（如独立成行的公式
+  // "∑_{i=1}^n a_i"）不产 WordBox，否则 hitTest 会把符号当成可点词；其原始文本
+  // 暂存于此，接到下一个产词 item 的 pre 上，确保语境里公式不丢。
+  let orphanSymbols = '';
   for (const item of textItems) {
     const tx = pdfjs.Util.transform(viewport.transform, item.transform);
     const fontH = Math.hypot(tx[0], tx[1]);
     if (fontH <= 0) continue;
 
     const wordMatches = [...item.cleanStr.matchAll(/[^\s\p{P}\p{S}]+(?:[-'\u2010-\u2015][^\s\p{P}\p{S}]+)*/gu)];
+    if (wordMatches.length === 0) {
+      orphanSymbols += item.rawStr + ' ';
+      continue;
+    }
     // 换行断词：pdf.js 把 "well-" + "known" 拆成两个 text item（前半 item 以连字符结尾）。
     // 若不保留连字符，前半词会变成 "well"，compoundNorm 的续词判断（/[-]$/）失效，
     // 两段永远接不成 "well-known"，标记/高亮就整体丢失。这里把 item 末尾的连字符并入前半词。
@@ -1145,6 +1160,9 @@ function buildBoxes(items: any[], viewport: pdfjs.PageViewport): WordBox[] {
     // compoundNorm 被拼成 "quantitativebehavioroftheseobjectsrealanalysis"，
     // 与标记词 "quantitative" 永远不匹配 → 部分已标记词不高亮。
     const lastMatchIdx = wordMatches.length - 1;
+    // 语境重建：跟踪本 item 内上一个词结束的 rawStr 偏移，用于切出词间原始片段
+    // （空格 / 标点 / 数学符号），见 WordBox.pre / post。
+    let prevRawEnd = 0;
     for (let matchIdx = 0; matchIdx < wordMatches.length; matchIdx++) {
       const match = wordMatches[matchIdx];
       const rawWord = match[0];
@@ -1165,6 +1183,13 @@ function buildBoxes(items: any[], viewport: pdfjs.PageViewport): WordBox[] {
         if (cleanPos === cleanEnd) { rawEnd = ri + 1; break; }
       }
       if (rawStart < 0) rawStart = 0;
+      // 词间原始片段：正则只取字母数字词，标点与 ∈ ∀ ∑ ∫ ≤ ≥ ≠ → ∞ 等数学符号
+      // 全被排除，只剩在这里。语境文本靠 pre + text + post 才能完整还原原句。
+      const gap = item.rawStr.slice(prevRawEnd, Math.max(prevRawEnd, rawStart));
+      const preText = matchIdx === 0 && orphanSymbols ? orphanSymbols + gap : gap;
+      if (matchIdx === 0) orphanSymbols = '';
+      const postText = matchIdx === lastMatchIdx ? item.rawStr.slice(rawEnd) : undefined;
+      prevRawEnd = rawEnd;
       // 注：不再因续词把 rawEnd 延伸到连字符——连字符字形由行末换行处理，
       // 高亮只盖真实词字母，避免延伸到错位的连字符位置。
 
@@ -1206,6 +1231,8 @@ function buildBoxes(items: any[], viewport: pdfjs.PageViewport): WordBox[] {
         rawStart,
         rawEnd,
         joinsNext: itemEndsWithHyphen && matchIdx === lastMatchIdx,
+        pre: preText,
+        post: postText,
       });
     }
   }
@@ -1213,91 +1240,53 @@ function buildBoxes(items: any[], viewport: pdfjs.PageViewport): WordBox[] {
 }
 
 /**
- * 基于视觉位置动态提取所选词的上下文句子。
+ * 基于原始 textContent 重建所选词所在的句子（4.4.34）。
  *
- * 核心思路：完全绕开字符偏移量，直接用词框的 y 坐标判断行，
- * 找到包含目标词（索引 targetIdx）的"视觉段落"中最近的句子边界。
+ * 旧实现先把「视觉段落」整段词收集起来（前后各最多 200 词）拼成文本再切句；
+ * 数学文本句点稀少，切句常失败 → 兜底直接返回整段（截 300 字符），
+ * 用户看到「把整个段落抓进单词本」。且旧文本由 WordBox.text 拼成，词切分正则
+ * 排除了 \p{S}，∈ ∀ ∑ ∫ ≤ ≥ ≠ → ∞ 等数学符号全部丢失，语境支离破碎。
  *
- * 算法：
- * 1. 从 targetIdx 出发，向前后扩展，收集同一段落的词（段落边界 = 行间距突变 > 1.5 倍行高）
- * 2. 把收集到的词拼成文本，在其中做句子切分
- * 3. 找到包含目标词在段落文本中位置的那个句子返回
- *
- * 这样即使同一个单词在页面其他地方也出现，也能精确定位到选中位置的上下文。
+ * 现在只取目标词前后各 CONTEXT_WINDOW_WORDS 个词的有限窗口，用 WordBox 的
+ * pre / text / post 重建原始文本（含空格、标点、数学符号），行间距突变处插入
+ * 换行作为段落边界，最后交给 extractContextSentence() 做句级切分 + 硬上限收紧。
+ * 符号只进入语境文本，绝不进入 WordBox.text（选词 / 高亮 / 查词链路不受影响）。
  */
+const CONTEXT_WINDOW_WORDS = 60;
+
 function extractSentenceAt(words: WordBox[], targetIdx: number): string {
   if (!words.length || targetIdx < 0 || targetIdx >= words.length) return '';
 
   const target = words[targetIdx];
-  const avgH = target.h;
+  const avgH = target.h || 1;
+  const start = Math.max(0, targetIdx - CONTEXT_WINDOW_WORDS);
+  const end = Math.min(words.length - 1, targetIdx + CONTEXT_WINDOW_WORDS);
 
-  // 向前扩展，直到遇到段落分隔（行间距突变）
-  let start = targetIdx;
-  for (let i = targetIdx - 1; i >= 0; i--) {
-    const prev = words[i];
-    const cur = words[i + 1];
-    // 行间距突变：当前词底部到下一词顶部超过 1.5 倍平均行高 → 段落边界
-    const rowGap = cur.y - (prev.y + prev.h);
-    if (rowGap > avgH * 1.5) break;
-    start = i;
-    // 最多向前取 200 个词，避免跨越多个段落
-    if (targetIdx - i > 200) break;
-  }
-
-  // 向后扩展
-  let end = targetIdx;
-  for (let i = targetIdx + 1; i < words.length; i++) {
-    const prev = words[i - 1];
-    const cur = words[i];
-    const rowGap = cur.y - (prev.y + prev.h);
-    if (rowGap > avgH * 1.5) break;
-    end = i;
-    if (i - targetIdx > 200) break;
-  }
-
-  // 把这段词拼成文本，同时记录目标词在拼接文本中的字符偏移
-  let paragraphText = '';
-  let targetCharOffset = -1;
+  let full = '';
+  let targetOffset = -1;
   for (let i = start; i <= end; i++) {
-    if (i === targetIdx) targetCharOffset = paragraphText.length;
-    if (i > start) paragraphText += ' ';
-    paragraphText += words[i].text;
-  }
-
-  if (targetCharOffset < 0) return paragraphText;
-
-  // 在段落文本中切句，找包含 targetCharOffset 的那句
-  const sentences = splitSentences(paragraphText);
-  for (const s of sentences) {
-    if (targetCharOffset >= s.offset && targetCharOffset < s.offset + s.text.length) {
-      return s.text;
+    const w = words[i];
+    const pre = w.pre || '';
+    if (i > start) {
+      const prev = words[i - 1];
+      const rowGap = w.y - (prev.y + prev.h);
+      if (rowGap > avgH * 1.5) {
+        // 行间距突变 = 段落边界：插入换行，句级切分会停在这里，绝不跨段抓。
+        full += '\n';
+      } else if (w.itemIdx !== prev.itemIdx
+        && full && !/\s$/.test(full) && !/^\s/.test(pre)) {
+        // 跨 textContent item 补一个视觉空格；同 item 内词间距由 pre 自带。
+        full += ' ';
+      }
     }
+    full += pre;
+    if (i === targetIdx) targetOffset = full.length;
+    full += w.text;
+    if (w.post) full += w.post;
   }
 
-  // 回退：返回整个段落（不超过 300 字符，避免太长）
-  return paragraphText.length > 300
-    ? paragraphText.slice(Math.max(0, targetCharOffset - 150), targetCharOffset + 150).trim()
-    : paragraphText;
-}
-
-function splitSentences(text: string): Array<{ text: string; offset: number }> {
-  const result: Array<{ text: string; offset: number }> = [];
-  // 改进的句子切分：
-  // 1. 使用负向后瞻避免在缩写词（Mr. Dr. U.S. etc.）后切分
-  // 2. 允许省略号（...）作为句子结束
-  const regex = /[^.!?…]*(?:\.(?!\s*[a-z])|[!?]|…)+(?:\s+|$)/g;
-  let m, lastEnd = 0;
-  while ((m = regex.exec(text)) !== null) {
-    const t = m[0].trim();
-    if (t) result.push({ text: t, offset: m.index });
-    lastEnd = m.index + m[0].length;
-  }
-  if (lastEnd < text.length) {
-    const trailing = text.slice(lastEnd).trim();
-    if (trailing) result.push({ text: trailing, offset: lastEnd });
-  }
-  if (result.length === 0 && text.trim()) result.push({ text: text.trim(), offset: 0 });
-  return result;
+  if (targetOffset < 0) return target.text;
+  return extractContextSentence(full, targetOffset, target.text.length) || target.text;
 }
 
 function findRange(words: WordBox[], target: string): [number, number] | null {

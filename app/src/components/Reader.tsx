@@ -24,6 +24,7 @@ import { resolveFontStack, normalizeFontToken } from '@/lib/fonts';
 import { BookDB, HighlightDB } from '@/lib/db';
 import { useReadingTimer } from '@/lib/useReadingTimer';
 import { putContent } from '@/lib/contentCache';
+import { extractContextSentence } from '@/lib/contextExtract';
 import { analyzeWordWithAI, hasApiKey as checkHasApiKey, type AIContextResponse } from '@/lib/aiService';
 import { SettingsDialog } from './SettingsDialog';
 import { Toaster } from '@/components/ui/sonner';
@@ -1170,18 +1171,12 @@ export function Reader({
     }
 
     if (positions.length === 0) {
-      // 尝试查找包含该单词的句子（处理清理后的单词可能和原文不完全匹配的情况）
-      const sentences = plainText.split(/[.!?。！？]+/);
-      for (const sentence of sentences) {
-        // 同时检查清理后的形式和原始形式
-        if (sentence.toLowerCase().includes(cleanWord) || sentence.toLowerCase().includes(word.toLowerCase())) {
-          const trimmed = sentence.trim();
-          return trimmed.length > 0 ? trimmed.substring(0, 300) : plainText.substring(0, 300);
-        }
-      }
-      // 兜底：返回包含该单词附近的文本（至少确保非空）
-      const fallback = plainText.substring(0, 300).trim();
-      return fallback.length > 0 ? fallback : '(上下文暂不可用)';
+      // 清理后的词形可能与原文不完全一致：退回用原词形定位，再走统一的句级截取
+      // （保留原文标点 / 数学符号、有硬上限），绝不返回整段或前 300 字符。
+      const original = word.toLowerCase();
+      const loose = original ? plainText.toLowerCase().indexOf(original) : -1;
+      if (loose >= 0) return extractContextSentence(plainText, loose, original.length);
+      return extractContextSentence(plainText, 0, 1) || '(上下文暂不可用)';
     }
 
     // 如果只有一个匹配，直接用；如果有多个，找包含在较完整句子中的那个
@@ -1203,26 +1198,9 @@ export function Reader({
       }
     }
 
-    // 获取单词前后的上下文（约 150 字符）
-    const contextStart = Math.max(0, wordIndex - 150);
-    const contextEnd = Math.min(plainText.length, wordIndex + cleanWord.length + 150);
-    let context = plainText.substring(contextStart, contextEnd);
-
-    // 确保从完整的单词开始和结束
-    if (contextStart > 0) {
-      const firstSpace = context.search(/\s/);
-      if (firstSpace > 0) {
-        context = context.substring(firstSpace + 1);
-      }
-    }
-    if (contextEnd < plainText.length) {
-      const lastSpace = context.lastIndexOf(' ');
-      if (lastSpace > 0) {
-        context = context.substring(0, lastSpace);
-      }
-    }
-
-    return context.trim();
+    // 统一的句级截取：只返回目标词所在的那一句，保留原文标点 / 数学符号，
+    // 并有硬上限（超长时以目标词为中心收紧），绝不再 ±150 字符把前后句一起抓进来。
+    return extractContextSentence(plainText, wordIndex, cleanWord.length);
   }, [chapterContent, htmlToPlainText]);
 
   // 添加书签
@@ -1531,23 +1509,9 @@ export function Reader({
         }
       }
 
-      // 从 bestPos 向前向后找句子边界
-      let sStart = bestPos;
-      while (sStart > 0) {
-        const ch = containerText[sStart - 1];
-        if (/[.!?。！？\n]/.test(ch)) break;
-        sStart--;
-      }
-      let sEnd = bestPos + cleanWord.length;
-      while (sEnd < containerText.length) {
-        const ch = containerText[sEnd];
-        if (/[.!?。！？\n]/.test(ch)) {
-          sEnd++; // 包含句子结束标点
-          break;
-        }
-        sEnd++;
-      }
-      return containerText.substring(sStart, sEnd).trim();
+      // 统一句级截取：保留原始标点 / 数学符号、有硬上限。
+      // 旧的手工扫描在数学文本（句点稀少）里会把整段容器文本抓进单词本。
+      return extractContextSentence(containerText, bestPos, cleanWord.length);
     })();
 
     return { word: cleanWord, sentence };
@@ -3073,9 +3037,8 @@ function iframeGetSentence(block: HTMLElement, raw: string): string {
   const full = block ? (block.textContent || '') : '';
   const idx = full.toLowerCase().indexOf(raw.toLowerCase());
   if (idx < 0) return '';
-  let s = idx; while (s > 0 && !/[.!?。！？\n]/.test(full[s - 1])) s--;
-  let e = idx + raw.length; while (e < full.length && !/[.!?。！？\n]/.test(full[e])) e++;
-  return full.slice(s, e).trim();
+  // 统一句级截取：保留原始标点 / 数学符号、有硬上限，绝不返回整个块。
+  return extractContextSentence(full, idx, raw.length);
 }
 function iframeGetWordInfo(doc: Document, x: number, y: number): { word: string; sentence: string } | null {
   let range: any = null;
