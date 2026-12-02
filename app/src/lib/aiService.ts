@@ -5,6 +5,7 @@ import { SettingsDB } from './db';
 import { LANGUAGE_NAMES } from '@/types';
 import type { Language } from '@/types';
 import { getBackendPort } from './backend';
+import { describeAIError, shouldTryNextModel } from './aiErrorClassify';
 
 // ============ 类型定义 ============
 
@@ -15,7 +16,12 @@ export interface AIProviderConfig {
   name: string;
   logo: string;
   apiBase: string;
-  model: string;
+  /**
+   * 候选模型，按优先级排列。官方下线某个模型时逐个降级尝试，避免「一个模型下线
+   * 整个 AI 功能不可用」（Moonshot 2026-08-31 下线 moonshot-v1 全系即为此案）。
+   * 用户在设置里填的自定义模型会插到队首（见 getModelCandidates）。
+   */
+  models: string[];
   description: string;
   docsUrl: string;
 }
@@ -52,7 +58,9 @@ export const AI_PROVIDERS: Record<AIProvider, AIProviderConfig> = {
     name: 'Kimi AI',
     logo: '🌙',
     apiBase: 'https://api.moonshot.cn/v1',
-    model: 'moonshot-v1-8k',
+    // 2026-12 现状：moonshot-v1 全系与 kimi-k2 系列已于 2026-08-31 下线，在售
+    // kimi-k3 / kimi-k3.1-pro；kimi-k2.6 将于 2026-12 底全面下线，仅作末位兜底。
+    models: ['kimi-k3', 'kimi-k3.1-pro', 'kimi-k2.6'],
     description: '月之暗面 Kimi AI，国内可用，中文理解优秀',
     docsUrl: 'https://platform.moonshot.cn/'
   },
@@ -61,7 +69,8 @@ export const AI_PROVIDERS: Record<AIProvider, AIProviderConfig> = {
     name: 'DeepSeek',
     logo: '🐋',
     apiBase: 'https://api.deepseek.com/v1',
-    model: 'deepseek-chat',
+    // 只保留 deepseek-chat：deepseek-reasoner 不接受 temperature，降级过去会 400。
+    models: ['deepseek-chat'],
     description: 'DeepSeek V3，推理能力强，性价比高',
     docsUrl: 'https://platform.deepseek.com/'
   },
@@ -70,8 +79,9 @@ export const AI_PROVIDERS: Record<AIProvider, AIProviderConfig> = {
     name: 'OpenAI',
     logo: '🤖',
     apiBase: 'https://api.openai.com/v1',
-    model: 'gpt-3.5-turbo',
-    description: 'GPT-3.5 Turbo，需要海外网络环境',
+    // gpt-3.5-turbo 已下线，改用 4o 系列。
+    models: ['gpt-4o-mini', 'gpt-4o'],
+    description: 'GPT-4o mini，需要海外网络环境',
     docsUrl: 'https://platform.openai.com/'
   },
   gemini: {
@@ -79,7 +89,7 @@ export const AI_PROVIDERS: Record<AIProvider, AIProviderConfig> = {
     name: 'Google Gemini',
     logo: '💎',
     apiBase: 'https://generativelanguage.googleapis.com/v1beta/openai',
-    model: 'gemini-2.0-flash',
+    models: ['gemini-2.0-flash'],
     description: 'Google Gemini，速度快，免费额度 generous',
     docsUrl: 'https://aistudio.google.com/app/apikey'
   }
@@ -109,6 +119,10 @@ async function tauriInvoke<T>(cmd: string, args: Record<string, any>): Promise<T
 
 const STORAGE_KEY_PROVIDER = 'ai_selected_provider';
 const STORAGE_KEY_PREFIX = 'ai_api_key_';
+// 用户手动覆盖的模型：官方再次下线模型时，用户填个新模型名即可恢复，无需等发版。
+const STORAGE_KEY_MODEL_OVERRIDE = 'ai_model_override_';
+// 上一次调用成功的模型：下次优先命中，少一次失败探测。
+const STORAGE_KEY_ACTIVE_MODEL = 'ai_active_model_';
 
 export async function getAllSavedApiKeys(): Promise<Record<AIProvider, string>> {
   const result: Record<string, string> = {};
@@ -147,6 +161,48 @@ export async function getAvailableProviders(): Promise<AIProvider[]> {
   return (Object.keys(allKeys) as AIProvider[]).filter(p => allKeys[p]?.length > 0);
 }
 
+// ============ 模型选择（候选链 / 用户覆盖） ============
+
+/** 内置候选里的首选模型，用于设置界面 placeholder。 */
+export function defaultModelOf(provider: AIProvider): string {
+  return AI_PROVIDERS[provider].models[0] || '';
+}
+
+/** 读取用户自定义模型（空串表示使用内置候选）。 */
+export async function getModelOverride(provider: AIProvider): Promise<string> {
+  const v = await SettingsDB.get(STORAGE_KEY_MODEL_OVERRIDE + provider);
+  return typeof v === 'string' ? v.trim() : '';
+}
+
+/** 保存用户自定义模型；传空串恢复默认候选链。 */
+export async function saveModelOverride(provider: AIProvider, model: string): Promise<void> {
+  await SettingsDB.set(STORAGE_KEY_MODEL_OVERRIDE + provider, (model || '').trim());
+}
+
+/**
+ * 计算模型尝试顺序：用户自定义 → 上次成功模型 → 内置候选，去重保序。
+ * 官方下线旧模型时自动滑到下一个可用项；用户填的自定义模型永远优先。
+ */
+export async function getModelCandidates(provider: AIProvider): Promise<string[]> {
+  const [overrideRaw, activeRaw] = await Promise.all([
+    SettingsDB.get(STORAGE_KEY_MODEL_OVERRIDE + provider),
+    SettingsDB.get(STORAGE_KEY_ACTIVE_MODEL + provider),
+  ]);
+  const override = typeof overrideRaw === 'string' ? overrideRaw.trim() : '';
+  const active = typeof activeRaw === 'string' ? activeRaw.trim() : '';
+  const list = [override, active, ...AI_PROVIDERS[provider].models].filter(Boolean);
+  return [...new Set(list)];
+}
+
+/** 记住最近成功的模型，下次优先命中。失败不影响主流程。 */
+async function rememberActiveModel(provider: AIProvider, model: string): Promise<void> {
+  try {
+    await SettingsDB.set(STORAGE_KEY_ACTIVE_MODEL + provider, model);
+  } catch {
+    /* 记住失败不影响本次调用 */
+  }
+}
+
 // ============ 统一的 fetch 封装（浏览器后端代理用） ============
 
 async function fetchWithTimeout(
@@ -165,7 +221,69 @@ async function fetchWithTimeout(
 
 // ============ 核心 AI 调用 ============
 
-// 统一的 AI 补全调用
+// Kimi K3 系列常驻思考，输出预算是「思考 + 正文」总量，给小了正文会为空。
+const KIMI_MIN_OUTPUT_TOKENS = 2048;
+
+// Kimi K3 系列参数硬限制（官方 models-overview）：temperature 固定 1.0，传其他值直接 400。
+function isKimiProvider(provider: AIProvider): boolean {
+  return provider === 'kimi';
+}
+
+// 用「指定模型」发一次请求，不做重试（重试/降级由 callAICompletion 统一处理）。
+async function requestCompletion(
+  provider: AIProvider,
+  apiKey: string,
+  messages: Array<{ role: string; content: string }>,
+  model: string,
+  temperature: number,
+  maxTokens: number
+): Promise<string> {
+  const kimi = isKimiProvider(provider);
+  // Kimi：不传 temperature（固定1.0）、输出预算抬高（覆盖思考 token）、降低推理强度省时省钱。
+  const outTokens = kimi ? Math.max(maxTokens, KIMI_MIN_OUTPUT_TOKENS) : maxTokens;
+
+  if (isTauri) {
+    // Tauri 环境：通过 Rust 命令发请求（绕过 CORS）
+    const result = await tauriInvoke<{ content: string | null; error: string | null }>('ai_chat', {
+      provider,
+      apiKey,
+      messages,
+      model,
+      temperature: kimi ? null : temperature,
+      maxTokens: outTokens,
+      reasoningEffort: kimi ? 'low' : null,
+    });
+    if (result.error) {
+      throw new Error(result.error);
+    }
+    return result.content || '';
+  }
+
+  // 浏览器环境：通过后端代理
+  const response = await fetchWithTimeout(`${aiProxyBase()}/api/ai/chat`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      provider,
+      apiKey,
+      messages,
+      model,
+      temperature: kimi ? null : temperature,
+      maxTokens: outTokens,
+      reasoningEffort: kimi ? 'low' : null,
+    })
+  }, 60000);
+
+  if (!response.ok) {
+    const errorData = await response.json().catch(() => ({} as { error?: string }));
+    throw new Error(errorData?.error || `API 请求失败: ${response.status}`);
+  }
+
+  const data = await response.json();
+  return data.content || '';
+}
+
+// 统一的 AI 补全调用：按候选链逐个尝试，只有「模型下线/不存在」才降级下一个。
 async function callAICompletion(
   provider: AIProvider,
   apiKey: string,
@@ -183,41 +301,31 @@ async function callAICompletion(
     { role: 'user', content: userPrompt }
   ];
 
-  if (isTauri) {
-    // Tauri 环境：通过 Rust 命令发请求（绕过 CORS）
-    const result = await tauriInvoke<{ content: string | null; error: string | null }>('ai_chat', {
-      provider,
-      apiKey,
-      messages,
-      temperature,
-      maxTokens,
-    });
-    if (result.error) {
-      throw new Error(result.error);
-    }
-    return result.content || '';
-  } else {
-    // 浏览器环境：通过后端代理
-    const response = await fetchWithTimeout(`${aiProxyBase()}/api/ai/chat`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        provider,
-        apiKey,
-        messages,
-        temperature,
-        maxTokens,
-      })
-    }, 60000);
+  const candidates = await getModelCandidates(provider);
+  let lastModelError: string | null = null;
 
-    if (!response.ok) {
-      const errorData = await response.json().catch(() => ({}));
-      throw new Error(errorData.error || `API 请求失败: ${response.status}`);
+  for (let i = 0; i < candidates.length; i++) {
+    const model = candidates[i];
+    try {
+      const content = await requestCompletion(provider, apiKey, messages, model, temperature, maxTokens);
+      if (!content) {
+        throw new Error('API 返回内容为空');
+      }
+      void rememberActiveModel(provider, model);
+      return content;
+    } catch (e: any) {
+      const msg = e?.message || String(e);
+      // 关键：只有模型下线/不存在才换下一个候选。Key 无效、额度不足、网络故障换模型也没用。
+      if (i < candidates.length - 1 && shouldTryNextModel(msg)) {
+        console.warn(`[AI] 模型 ${model} 不可用，自动降级到下一个候选：${msg}`);
+        lastModelError = msg;
+        continue;
+      }
+      throw new Error(describeAIError(msg));
     }
-
-    const data = await response.json();
-    return data.content || '';
   }
+
+  throw new Error(describeAIError(lastModelError || 'AI 请求失败'));
 }
 
 // 解析 AI 响应
@@ -347,21 +455,25 @@ export async function chatWithAI(
 export async function testApiKey(provider: AIProvider, apiKey: string): Promise<ApiKeyTestResult> {
   console.log(`[AI] testApiKey: provider=${provider}, isTauri=${isTauri}, isDev=${isDev}`);
 
+  // 用首个候选模型测试：与真实调用保持一致，避免"测的模型和实际用的模型不同"。
+  const testModel = (await getModelCandidates(provider))[0];
+
   if (isTauri) {
     // Tauri 环境：通过 Rust 命令测试 Key（绕过 CORS）
     try {
       const result = await tauriInvoke<{ success: boolean; error: string | null }>('ai_test_key', {
         provider,
         apiKey,
+        model: testModel,
       });
       console.log('[AI] testApiKey result:', result);
       return {
         success: result.success,
-        error: result.error || undefined,
+        error: result.error ? describeAIError(result.error) : undefined,
       };
     } catch (error: any) {
       console.error('[AI] testApiKey invoke error:', error);
-      return { success: false, error: error?.message || 'Tauri 命令调用失败' };
+      return { success: false, error: describeAIError(error?.message || 'Tauri 命令调用失败') };
     }
   } else {
     // 浏览器环境：通过后端代理
@@ -371,7 +483,7 @@ export async function testApiKey(provider: AIProvider, apiKey: string): Promise<
       const response = await fetchWithTimeout(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ provider, apiKey }),
+        body: JSON.stringify({ provider, apiKey, model: testModel }),
       }, 20000);
 
       if (!response.ok) {

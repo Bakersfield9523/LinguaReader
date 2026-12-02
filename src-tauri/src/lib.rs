@@ -69,21 +69,62 @@ struct AiChatResult {
     error: Option<String>,
 }
 
+/// 返回 (api_base, 默认模型)。默认模型只在调用方未指定 model 时兜底；
+/// 真正的候选链与降级由前端 aiService.getModelCandidates 负责（用户可覆盖）。
 fn get_provider_config(provider: &str) -> Option<(&'static str, &'static str)> {
     match provider {
-        "kimi" => Some(("https://api.moonshot.cn/v1", "moonshot-v1-8k")),
+        // moonshot-v1 全系与 kimi-k2 系列已于 2026-08-31 下线；在售 kimi-k3 / k3.1-pro。
+        "kimi" => Some(("https://api.moonshot.cn/v1", "kimi-k3")),
         "deepseek" => Some(("https://api.deepseek.com/v1", "deepseek-chat")),
-        "openai" => Some(("https://api.openai.com/v1", "gpt-3.5-turbo")),
+        "openai" => Some(("https://api.openai.com/v1", "gpt-4o-mini")),
         "gemini" => Some(("https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.0-flash")),
         _ => None,
+    }
+}
+
+/// Kimi K3 系列常驻思考，输出预算是「思考 + 正文」总量，给小了正文会为空。
+const KIMI_MIN_OUTPUT_TOKENS: u32 = 2048;
+
+/// 按 provider 构造 chat/completions 请求体。
+///
+/// ⚠️ Kimi K3 系列 temperature 固定 1.0，传其他值直接 400（InvalidParameter），
+/// 且 max_tokens 已弃用、改用 max_completion_tokens。这里在 Rust 侧强制分支，
+/// 即使前端误传 temperature 也不会把整条链路打死。其他 provider 保持原语义。
+fn build_ai_body(
+    provider: &str,
+    model: &str,
+    messages: &[serde_json::Value],
+    temperature: Option<f64>,
+    max_tokens: Option<u32>,
+    reasoning_effort: Option<&str>,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({ "model": model, "messages": messages });
+    if provider == "kimi" {
+        let budget = max_tokens.unwrap_or(800).max(KIMI_MIN_OUTPUT_TOKENS);
+        body["max_completion_tokens"] = serde_json::json!(budget);
+        body["reasoning_effort"] = serde_json::json!(reasoning_effort.unwrap_or("low"));
+    } else {
+        body["max_tokens"] = serde_json::json!(max_tokens.unwrap_or(800));
+        if let Some(t) = temperature {
+            body["temperature"] = serde_json::json!(t);
+        }
+    }
+    body
+}
+
+/// 取实际使用的模型：显式指定优先，否则用 provider 默认。
+fn resolve_model<'a>(model: Option<&'a str>, default_model: &'a str) -> &'a str {
+    match model {
+        Some(m) if !m.trim().is_empty() => m.trim(),
+        _ => default_model,
     }
 }
 
 /// 测试 API Key 是否有效
 /// 前端调用：invoke('ai_test_key', { provider: 'kimi', apiKey: 'xxx' })
 #[tauri::command]
-async fn ai_test_key(provider: String, api_key: String) -> Result<AiTestKeyResult, String> {
-    let (api_base, model) = match get_provider_config(&provider) {
+async fn ai_test_key(provider: String, api_key: String, model: Option<String>) -> Result<AiTestKeyResult, String> {
+    let (api_base, default_model) = match get_provider_config(&provider) {
         Some(c) => c,
         None => return Ok(AiTestKeyResult {
             success: false,
@@ -98,15 +139,21 @@ async fn ai_test_key(provider: String, api_key: String) -> Result<AiTestKeyResul
         });
     }
 
+    let use_model = resolve_model(model.as_deref(), default_model).to_string();
     let url = format!("{}/chat/completions", api_base);
-    let body = serde_json::json!({
-        "model": model,
-        "messages": [{"role": "user", "content": "Hi"}],
-        "max_tokens": 5,
-    });
+    // 探活：给足最低输出预算（推理模型会把 token 花在思考上），并降低推理强度求快。
+    // 旧实现用 max_tokens=5 + 旧模型名，既测不准也会在模型下线时整体失效。
+    let body = build_ai_body(
+        &provider,
+        &use_model,
+        &[serde_json::json!({"role": "user", "content": "Hi"})],
+        None,
+        Some(256),
+        Some("low"),
+    );
 
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
+        .timeout(std::time::Duration::from_secs(45))
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -146,10 +193,12 @@ async fn ai_chat(
     provider: String,
     api_key: String,
     messages: Vec<serde_json::Value>,
+    model: Option<String>,
     temperature: Option<f64>,
     max_tokens: Option<u32>,
+    reasoning_effort: Option<String>,
 ) -> Result<AiChatResult, String> {
-    let (api_base, model) = match get_provider_config(&provider) {
+    let (api_base, default_model) = match get_provider_config(&provider) {
         Some(c) => c,
         None => return Ok(AiChatResult {
             content: None,
@@ -164,16 +213,20 @@ async fn ai_chat(
         });
     }
 
+    let use_model = resolve_model(model.as_deref(), default_model).to_string();
     let url = format!("{}/chat/completions", api_base);
-    let body = serde_json::json!({
-        "model": model,
-        "messages": messages,
-        "temperature": temperature.unwrap_or(0.3),
-        "max_tokens": max_tokens.unwrap_or(800),
-    });
+    let body = build_ai_body(
+        &provider,
+        &use_model,
+        &messages,
+        temperature,
+        max_tokens,
+        reasoning_effort.as_deref(),
+    );
 
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
+        // 推理模型常驻思考可能较慢（K3 low 档通常 5–20s），给足 90s。
+        .timeout(std::time::Duration::from_secs(90))
         .build()
         .map_err(|e| e.to_string())?;
 

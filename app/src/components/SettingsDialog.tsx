@@ -12,7 +12,10 @@ import {
   getSelectedProvider,
   saveSelectedProvider,
   testApiKey,
-  hasApiKey
+  hasApiKey,
+  getModelOverride,
+  saveModelOverride,
+  defaultModelOf,
 } from '@/lib/aiService';
 import type { AIProvider } from '@/lib/aiService';
 
@@ -28,6 +31,11 @@ export function SettingsDialog({ open, onOpenChange }: SettingsDialogProps) {
   });
   const [showKeys, setShowKeys] = useState<Record<AIProvider, boolean>>({
     kimi: false, deepseek: false, openai: false, gemini: false
+  });
+  // 用户自定义模型（留空 = 使用内置候选链）。官方再下线模型时，
+  // 在这里填平台在售的新模型名即可恢复，不必等重新构建发版。
+  const [modelOverrides, setModelOverrides] = useState<Record<AIProvider, string>>({
+    kimi: '', deepseek: '', openai: '', gemini: ''
   });
   const [isLoading, setIsLoading] = useState(true);
   const [testingProvider, setTestingProvider] = useState<AIProvider | null>(null);
@@ -46,12 +54,22 @@ export function SettingsDialog({ open, onOpenChange }: SettingsDialogProps) {
   const loadSettings = async () => {
     setIsLoading(true);
     try {
-      const [savedKeys, savedProvider] = await Promise.all([
+      const [savedKeys, savedProvider, kimiModel, deepseekModel, openaiModel, geminiModel] = await Promise.all([
         getAllSavedApiKeys(),
-        getSelectedProvider()
+        getSelectedProvider(),
+        getModelOverride('kimi'),
+        getModelOverride('deepseek'),
+        getModelOverride('openai'),
+        getModelOverride('gemini'),
       ]);
       setApiKeys(savedKeys);
       setSelectedProvider(savedProvider);
+      setModelOverrides({
+        kimi: kimiModel,
+        deepseek: deepseekModel,
+        openai: openaiModel,
+        gemini: geminiModel,
+      });
       const hasKey = await hasApiKey();
       setHasAnyKey(hasKey);
       setTestResults({ kimi: null, deepseek: null, openai: null, gemini: null });
@@ -77,11 +95,15 @@ export function SettingsDialog({ open, onOpenChange }: SettingsDialogProps) {
     setTestingProvider(provider);
     setTestResults(prev => ({ ...prev, [provider]: null }));
 
+    // 先落盘 Key 与模型：测试失败（模型下线 / 网络抖动）不应该阻止保存，
+    // 否则用户换了新 Key 也会因为旧模型名失效而存不进去，反而更难恢复。
+    await saveApiKey(provider, key);
+    await saveModelOverride(provider, modelOverrides[provider] || '');
+
     try {
       const result = await testApiKey(provider, key);
-      
+
       if (result.success) {
-        await saveApiKey(provider, key);
         setTestResults(prev => ({ ...prev, [provider]: { status: 'success' } }));
         // 如果当前选中的是这个 provider，重新检查
         if (selectedProvider === provider) {
@@ -95,7 +117,7 @@ export function SettingsDialog({ open, onOpenChange }: SettingsDialogProps) {
     } finally {
       setTestingProvider(null);
     }
-  }, [apiKeys, selectedProvider]);
+  }, [apiKeys, selectedProvider, modelOverrides]);
 
   const handleSelectProvider = useCallback(async (provider: AIProvider) => {
     setSelectedProvider(provider);
@@ -214,6 +236,23 @@ export function SettingsDialog({ open, onOpenChange }: SettingsDialogProps) {
                         {showKeys[provider.id] ? '隐藏' : '显示'}
                       </button>
                     </div>
+                  </div>
+
+                  {/* 模型（可选）：官方下线旧模型时，填在售新模型名即可恢复，无需等发版 */}
+                  <div className="mt-2">
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs text-white/40 shrink-0 w-8">模型</span>
+                      <Input
+                        value={modelOverrides[provider.id]}
+                        onChange={(e) => setModelOverrides(prev => ({ ...prev, [provider.id]: e.target.value }))}
+                        onBlur={() => saveModelOverride(provider.id, modelOverrides[provider.id])}
+                        placeholder={`留空使用默认：${defaultModelOf(provider.id)}`}
+                        className="bg-[#1e2125] border-white/10 text-white placeholder:text-white/30 text-xs h-8"
+                      />
+                    </div>
+                    <p className="text-[11px] text-white/30 mt-1 pl-10">
+                      平台下线旧模型时，在这里填在售的新模型名即可恢复（如 kimi-k3）
+                    </p>
                   </div>
 
                   {/* 测试结果 */}
