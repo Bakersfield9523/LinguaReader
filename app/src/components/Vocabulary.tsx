@@ -6,6 +6,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { PronunciationButtons } from './PronunciationButtons';
 import { exportWordsToDocx, exportWordsToCSV } from '@/lib/exportWords';
+import { findTargetSentenceSpan } from '@/lib/contextExtract';
 import { LANGUAGE_NAMES } from '@/types';
 import type { WordMarker, Book, Language } from '@/types';
 
@@ -462,7 +463,7 @@ export function Vocabulary({ words, books, onDeleteWord, onUpdateWord }: Vocabul
                 <div>
                   <p className="text-sm text-white/50 mb-2">原文语境</p>
                   <div className="p-4 rounded-xl bg-white/5 border-l-4 border-[#e5a349]">
-                    <p className="text-white/70 italic">"{selectedWord.context}"</p>
+                    <ContextQuote context={selectedWord.context} word={selectedWord.word} />
                   </div>
                 </div>
               )}
@@ -531,5 +532,34 @@ export function Vocabulary({ words, books, onDeleteWord, onUpdateWord }: Vocabul
         </DialogContent>
       </Dialog>
     </div>
+  );
+}
+
+/**
+ * 原文语境引用块（4.4.36）。
+ *
+ * 语境现在包含目标句 + 前后各一句，这里把「目标词所在句」加粗，避免多句时
+ * 看不出词在哪一句。定位是运行时按已存字符串做的，4.4.35 及以前存的旧记录
+ * 没有额外字段也能正常显示（找不到就整段普通渲染）。
+ */
+function ContextQuote({ context, word }: { context: string; word: string }) {
+  const parts = useMemo(() => {
+    const span = findTargetSentenceSpan(context, word);
+    if (!span) return { before: context, mid: '', after: '' };
+    return {
+      before: context.slice(0, span.start),
+      mid: context.slice(span.start, span.end),
+      after: context.slice(span.end),
+    };
+  }, [context, word]);
+
+  return (
+    <p className="text-white/70 italic leading-relaxed">
+      "{parts.before}
+      {parts.mid && (
+        <strong className="font-semibold not-italic text-white/95">{parts.mid}</strong>
+      )}
+      {parts.after}"
+    </p>
   );
 }

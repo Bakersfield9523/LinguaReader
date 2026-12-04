@@ -24,7 +24,7 @@ import { resolveFontStack, normalizeFontToken } from '@/lib/fonts';
 import { BookDB, HighlightDB } from '@/lib/db';
 import { useReadingTimer } from '@/lib/useReadingTimer';
 import { putContent } from '@/lib/contentCache';
-import { extractContextSentence } from '@/lib/contextExtract';
+import { extractContextWithNeighbors } from '@/lib/contextExtract';
 import { analyzeWordWithAI, hasApiKey as checkHasApiKey, type AIContextResponse } from '@/lib/aiService';
 import { SettingsDialog } from './SettingsDialog';
 import { Toaster } from '@/components/ui/sonner';
@@ -1147,9 +1147,18 @@ export function Reader({
   // 获取单词周围的上下文
   // 辅助函数：从 HTML 提取纯文本
   const htmlToPlainText = useCallback((html: string): string => {
+    // 4.4.36：块级元素之间补**空行**，让分句器能识别段落边界。
+    // 单个换行在分句器里只当空格（一句话被浏览器折行不应被当成两句），
+    // 所以这里必须用 '\n\n' 而不是 '\n'。
+    const withBreaks = html.replace(
+      /<\/(?:p|div|li|h[1-6]|blockquote|section|article|tr)\s*>|<br\s*\/?>/gi,
+      '\n\n',
+    );
     const temp = document.createElement('div');
-    temp.innerHTML = html;
-    return (temp.textContent || '').replace(/\s+/g, ' ');
+    temp.innerHTML = withBreaks;
+    return (temp.textContent || '')
+      .replace(/[ \t]+/g, ' ')
+      .replace(/\n{3,}/g, '\n\n');
   }, []);
 
   const getWordContext = useCallback((word: string): string => {
@@ -1175,8 +1184,8 @@ export function Reader({
       // （保留原文标点 / 数学符号、有硬上限），绝不返回整段或前 300 字符。
       const original = word.toLowerCase();
       const loose = original ? plainText.toLowerCase().indexOf(original) : -1;
-      if (loose >= 0) return extractContextSentence(plainText, loose, original.length);
-      return extractContextSentence(plainText, 0, 1) || '(上下文暂不可用)';
+      if (loose >= 0) return extractContextWithNeighbors(plainText, loose, original.length).text;
+      return extractContextWithNeighbors(plainText, 0, 1).text || '(上下文暂不可用)';
     }
 
     // 如果只有一个匹配，直接用；如果有多个，找包含在较完整句子中的那个
@@ -1200,7 +1209,7 @@ export function Reader({
 
     // 统一的句级截取：只返回目标词所在的那一句，保留原文标点 / 数学符号，
     // 并有硬上限（超长时以目标词为中心收紧），绝不再 ±150 字符把前后句一起抓进来。
-    return extractContextSentence(plainText, wordIndex, cleanWord.length);
+    return extractContextWithNeighbors(plainText, wordIndex, cleanWord.length).text;
   }, [chapterContent, htmlToPlainText]);
 
   // 添加书签
@@ -1511,7 +1520,7 @@ export function Reader({
 
       // 统一句级截取：保留原始标点 / 数学符号、有硬上限。
       // 旧的手工扫描在数学文本（句点稀少）里会把整段容器文本抓进单词本。
-      return extractContextSentence(containerText, bestPos, cleanWord.length);
+      return extractContextWithNeighbors(containerText, bestPos, cleanWord.length).text;
     })();
 
     return { word: cleanWord, sentence };
@@ -3038,7 +3047,7 @@ function iframeGetSentence(block: HTMLElement, raw: string): string {
   const idx = full.toLowerCase().indexOf(raw.toLowerCase());
   if (idx < 0) return '';
   // 统一句级截取：保留原始标点 / 数学符号、有硬上限，绝不返回整个块。
-  return extractContextSentence(full, idx, raw.length);
+  return extractContextWithNeighbors(full, idx, raw.length).text;
 }
 function iframeGetWordInfo(doc: Document, x: number, y: number): { word: string; sentence: string } | null {
   let range: any = null;

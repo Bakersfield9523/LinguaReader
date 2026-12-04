@@ -4,7 +4,7 @@ import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { HighlightDB } from '@/lib/db';
 import { fileDataToArrayBuffer } from '@/lib/fileParser';
 import { createDestPageResolver, createPdfDestAdapter } from '@/lib/pdfDest';
-import { extractContextSentence } from '@/lib/contextExtract';
+import { extractContextWithNeighbors } from '@/lib/contextExtract';
 import { ZoomIn, ZoomOut, Maximize, ChevronLeft, ChevronRight } from 'lucide-react';
 import type { WordMarker } from '@/types';
 
@@ -1247,12 +1247,13 @@ function buildBoxes(items: any[], viewport: pdfjs.PageViewport): WordBox[] {
  * 用户看到「把整个段落抓进单词本」。且旧文本由 WordBox.text 拼成，词切分正则
  * 排除了 \p{S}，∈ ∀ ∑ ∫ ≤ ≥ ≠ → ∞ 等数学符号全部丢失，语境支离破碎。
  *
- * 现在只取目标词前后各 CONTEXT_WINDOW_WORDS 个词的有限窗口，用 WordBox 的
- * pre / text / post 重建原始文本（含空格、标点、数学符号），行间距突变处插入
- * 换行作为段落边界，最后交给 extractContextSentence() 做句级切分 + 硬上限收紧。
+ * 4.4.36：只取目标词前后各 CONTEXT_WINDOW_WORDS 个词的窗口（60 → 120，保证长句
+ * 能被完整重建），用 WordBox 的 pre / text / post 重建原始文本（含空格、标点、
+ * 数学符号），行间距突变处插入**空行**作为段落边界，最后交给
+ * extractContextWithNeighbors() 做「整句 + 前后各一句」装配，绝不切半句。
  * 符号只进入语境文本，绝不进入 WordBox.text（选词 / 高亮 / 查词链路不受影响）。
  */
-const CONTEXT_WINDOW_WORDS = 60;
+const CONTEXT_WINDOW_WORDS = 120;
 
 function extractSentenceAt(words: WordBox[], targetIdx: number): string {
   if (!words.length || targetIdx < 0 || targetIdx >= words.length) return '';
@@ -1271,8 +1272,9 @@ function extractSentenceAt(words: WordBox[], targetIdx: number): string {
       const prev = words[i - 1];
       const rowGap = w.y - (prev.y + prev.h);
       if (rowGap > avgH * 1.5) {
-        // 行间距突变 = 段落边界：插入换行，句级切分会停在这里，绝不跨段抓。
-        full += '\n';
+        // 行间距突变 = 段落边界。⚠️ 必须插**空行**（'\n\n'）：单个换行在 4.4.36 的
+        // 分句器里只当空格（TXT / EPUB 硬换行不能用它切句），只有空行才是段界。
+        full += '\n\n';
       } else if (w.itemIdx !== prev.itemIdx
         && full && !/\s$/.test(full) && !/^\s/.test(pre)) {
         // 跨 textContent item 补一个视觉空格；同 item 内词间距由 pre 自带。
@@ -1286,7 +1288,7 @@ function extractSentenceAt(words: WordBox[], targetIdx: number): string {
   }
 
   if (targetOffset < 0) return target.text;
-  return extractContextSentence(full, targetOffset, target.text.length) || target.text;
+  return extractContextWithNeighbors(full, targetOffset, target.text.length).text || target.text;
 }
 
 function findRange(words: WordBox[], target: string): [number, number] | null {
