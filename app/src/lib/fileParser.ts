@@ -7,6 +7,7 @@ import { BookDB } from './db';
 import { splitHrefAnchor, buildChapterId, sliceHtmlByAnchor } from './epubSlice';
 import { buildOutlineChapters, type OutlineEntry } from './pdfOutline';
 import { createDestPageResolver, createPdfDestAdapter } from './pdfDest';
+import { isSameSplitFamily, looksLikeContinuationByContent } from './epubContinuation';
 
 // 导入 worker URL（Vite 会自动处理为静态资源路径）
 // @ts-ignore
@@ -320,6 +321,10 @@ export class EPUBParser {
   // 4.4.18：canonicalKey(文档) -> 该文档内各章锚点，按目录出现顺序。
   // 供切片时确定「下一章边界」：[本锚点, 下一锚点)。一文件一章的书这里不会有记录。
   private docAnchorOrder: Map<string, string[]> = new Map();
+  // 4.4.37：被 calibre 等工具拆成多个 spine 文档的同一章（…_split_000 / _split_001），
+  // 目录只指向第一个文档。canonicalKey(章 href) -> 续篇 spine href（按 spine 顺序）。
+  // 续篇正文并入该章，且**不再**单独生成目录项（旧版会把它们补成 "书名 (2)…(9)"）。
+  private spineContinuations: Map<string, string[]> = new Map();
 
   constructor(arrayBuffer: ArrayBuffer) {
     this.book = ePub(arrayBuffer);
@@ -862,41 +867,83 @@ export class EPUBParser {
    */
   private async appendMissingSpineChapters(chapters: Chapter[], startIndex: number): Promise<Chapter[]> {
     try {
-      const spineHrefs = Array.from(this.getSpineHrefs());
+      const spineHrefs: string[] = ((this.book?.spine?.items as any[]) || [])
+        .map((it: any) => it?.href)
+        .filter((h: any) => !!h);
       if (spineHrefs.length === 0) return chapters;
 
-      // 只统计「能解析到 spine」的目录条目，避免同一文档被判定为缺失而重复补章节
-      const covered = new Set<string>();
+      // 4.4.37：canonicalKey(spine 文档) -> 以该文档为起点的目录章节。
+      // ⚠️ 旧版只算 covered 集合、然后把每个缺失文档都补成新章节 —— 对「一章被拆成
+      // 多个 spine 文档」的书（calibre 的 …_split_000 / …_split_001），split_001 不在
+      // 目录里 → 被补成新章，deriveChapterTitle 取到 <title>=书名 → 目录里冒出一串
+      // "The White Tiger (2)…(9)"，而真正章节正文其实躺在 split_001 里。
+      const chapterByKey = new Map<string, Chapter>();
       const collect = (list: Chapter[]) => {
         for (const c of list) {
-          if (c.href && this.resolveHrefToSpine(c.href)) {
-            covered.add(this.canonicalKey(c.href));
+          if (c.href) {
+            const key = this.canonicalKey(this.resolveHrefToSpine(c.href) || c.href);
+            if (!chapterByKey.has(key)) chapterByKey.set(key, c);
           }
           if (c.children && c.children.length > 0) collect(c.children);
         }
       };
       collect(chapters);
 
-      const missing = spineHrefs.filter(h => !!h && !covered.has(this.canonicalKey(h)));
-
+      const missingKeys = new Set<string>();
+      const missing: string[] = [];
+      for (const h of spineHrefs) {
+        const key = this.canonicalKey(h);
+        if (chapterByKey.has(key)) continue;
+        if (missingKeys.has(key)) continue;
+        missingKeys.add(key);
+        missing.push(h);
+      }
       if (missing.length === 0) return chapters;
+
+      // 目录只有一条（典型：只有 "Start" 的老书）时绝不做续篇合并：
+      // 否则所有 spine 文档都会被并进那一章，整本书塌成一个大章节。
+      const allowMerge = flattenChapters(chapters).length > 1;
 
       // 上限保护：极端情况（每页一个 spine 文件的大部头）不无限补章节
       const MAX_APPEND = 1000;
       // 取标题要解压文档，只给前若干个取名，避免导入变慢
       const MAX_TITLE_LOOKUP = 60;
-      const list = missing.slice(0, MAX_APPEND);
-      console.log(`[EPUB] 目录缺失 ${missing.length} 个 spine 文档，正在补全为章节`);
+      let lookupBudget = MAX_TITLE_LOOKUP;
+      let appended = 0;
+      console.log(`[EPUB] 目录缺失 ${missing.length} 个 spine 文档，正在补全/合并`);
 
       let idx = startIndex;
       const seenTitles = new Set<string>();
       for (const ch of flattenChapters(chapters)) seenTitles.add(ch.title.trim().toLowerCase());
       for (const ch of chapters) seenTitles.add(ch.title.trim().toLowerCase());
 
-      for (const href of list) {
+      // 按 spine 顺序走：未覆盖文档若与上一个文档同属一章（分卷续篇），并入该章正文；
+      // 否则沿用旧逻辑补成新章节。
+      let prevHref: string | null = null;
+      let prevChapter: Chapter | null = null;
+
+      for (const href of spineHrefs) {
+        const key = this.canonicalKey(href);
+        const own = chapterByKey.get(key);
+        if (own) {
+          prevHref = href;
+          prevChapter = own;
+          continue;
+        }
+        if (!missingKeys.has(key)) continue;
+        missingKeys.delete(key);
+
+        if (allowMerge && prevChapter && prevHref && (await this.isContinuationOf(href, prevHref))) {
+          this.addContinuation(prevChapter.href, href);
+          prevHref = href;
+          continue;
+        }
+
+        if (appended >= MAX_APPEND) break;
         const fallback = `Section ${idx + 1}`;
         let title = fallback;
-        if (idx - startIndex < MAX_TITLE_LOOKUP) {
+        if (lookupBudget > 0) {
+          lookupBudget--;
           title = await this.deriveChapterTitle(href, fallback);
         }
         // 重名去重，避免目录里出现一串同名条目
@@ -907,7 +954,7 @@ export class EPUBParser {
         }
         seenTitles.add(finalTitle.trim().toLowerCase());
 
-        chapters.push({
+        const added: Chapter = {
           id: href,
           title: finalTitle,
           index: idx++,
@@ -915,13 +962,53 @@ export class EPUBParser {
           level: 0,
           type: classifyChapter(finalTitle),
           isFrontMatter: classifyChapter(finalTitle) === 'frontmatter',
-        });
+        };
+        chapters.push(added);
+        appended++;
+        prevHref = href;
+        prevChapter = added;
       }
 
       return chapters;
     } catch (e) {
       console.warn('[EPUB] 补全缺失章节失败:', e);
       return chapters;
+    }
+  }
+
+  /** 记录「续篇 spine 文档」归属于某一章（按 spine 顺序）。 */
+  private addContinuation(chapterHref: string | undefined, continuationHref: string): void {
+    if (!chapterHref) return;
+    const key = this.canonicalKey(this.resolveHrefToSpine(chapterHref) || chapterHref);
+    const list = this.spineContinuations.get(key) || [];
+    if (!list.includes(continuationHref)) list.push(continuationHref);
+    this.spineContinuations.set(key, list);
+  }
+
+  /**
+   * 判断 href 是否只是 prevHref 的「续篇分卷」，而不是独立的一章。
+   *
+   * 判据（满足其一即可）：
+   *  1. 文件名同源：`xxx_split_000` / `xxx_split_001`、`xxx_part1` / `xxx_part2` 这类
+   *     calibre 拆卷命名；
+   *  2. 内容无自己的标题（没有 h1~h4），且 `<title>` 等于书名或与前一个文档相同
+   *     —— 续篇是从正文中间切开的段落流，不会重复章标题。
+   */
+  private async isContinuationOf(href: string, prevHref: string): Promise<boolean> {
+    // 命名判据：_split_000 / _split_001、part1 / part2 同源拆卷
+    if (isSameSplitFamily(href, prevHref)) return true;
+
+    try {
+      const raw = await this.readZipText(href);
+      if (!raw) return false;
+      const head = raw.length > 200000 ? raw.slice(0, 200000) : raw;
+      const prevRaw = await this.readZipText(prevHref);
+      const prevHead = prevRaw ? (prevRaw.length > 200000 ? prevRaw.slice(0, 200000) : prevRaw) : null;
+      const bookTitle = String(this.book?.packaging?.metadata?.title || '');
+      // 内容判据：无自有 h1~h4 标题，且 <title> 等于书名或与上一文档相同
+      return looksLikeContinuationByContent(head, prevHead, bookTitle);
+    } catch {
+      return false;
     }
   }
 
@@ -1004,7 +1091,14 @@ export class EPUBParser {
         try {
           const raw = await this.readZipText(c.href);
           if (!raw) continue;
-          const n = countTextUnits(stripHtmlToText(raw), lang);
+          let text = stripHtmlToText(raw);
+          // 4.4.37：续篇 spine 文档（…_split_001 等）的文字并入该章，字数才准
+          const conts = this.spineContinuations.get(this.canonicalKey(this.resolveHrefToSpine(c.href) || c.href)) || [];
+          for (const cont of conts) {
+            const contRaw = await this.readZipText(cont);
+            if (contRaw) text += '\n' + stripHtmlToText(contRaw);
+          }
+          const n = countTextUnits(text, lang);
           if (n > 0) { c.wordCount = n; changed = true; }
         } catch {
           // ignore
@@ -1050,7 +1144,7 @@ export class EPUBParser {
           const section = await this.book.section?.(resolved || href);
           if (section) {
             const html = section.output ? section.output() : (section.textContent || '');
-            return this.processHTML(html, resolved || href);
+            return await this.withContinuations(this.processHTML(html, resolved || href), resolved || href);
           }
         } catch (e) {
           // ignore
@@ -1092,9 +1186,57 @@ export class EPUBParser {
         finalHtml = sliceHtmlByAnchor(html, anchor, next) ?? html;
       }
 
-      return this.processHTML(finalHtml, baseHref);
+      return await this.withContinuations(this.processHTML(finalHtml, baseHref), baseHref);
     } catch (e) {
       console.warn('Error loading raw content:', href, e);
+      return { html: '', css: '' };
+    }
+  }
+
+  /**
+   * 4.4.37：把「续篇 spine 文档」（如 calibre 拆卷的 …_split_001）的正文接在章节正文之后。
+   * 续篇不单独出现在目录里，但它的文字必须能读到。
+   */
+  private async withContinuations(
+    main: { html: string; css: string },
+    baseHref: string,
+  ): Promise<{ html: string; css: string }> {
+    const conts = this.spineContinuations.get(this.canonicalKey(baseHref));
+    if (!conts || conts.length === 0) return main;
+
+    let html = main.html;
+    let css = main.css;
+    for (const contHref of conts) {
+      const part = await this.loadSpinePart(contHref);
+      if (part.html) html += `\n${part.html}`;
+      if (part.css) css += `\n${part.css}`;
+    }
+    return { html, css };
+  }
+
+  /** 读取单个 spine 文档 → 处理后的 HTML + CSS（不追续篇，避免递归） */
+  private async loadSpinePart(href: string): Promise<{ html: string; css: string }> {
+    try {
+      const resolved = this.resolveHrefToSpine(href);
+      const ordered = resolved
+        ? [resolved, ...this.hrefCandidates(href).filter(c => c !== resolved)]
+        : this.hrefCandidates(href);
+      let item: any = null;
+      for (const cand of ordered) {
+        try {
+          const got = await this.book.spine.get(cand);
+          if (got) { item = got; break; }
+        } catch {
+          // ignore
+        }
+      }
+      if (!item) return { html: '', css: '' };
+      await item.load(this.book.load.bind(this.book));
+      const html = typeof item.output === 'function' ? item.output() : '';
+      if (!html) return { html: '', css: '' };
+      return this.processHTML(html, resolved || item.href || href);
+    } catch (e) {
+      console.warn('[EPUB] 续篇文档加载失败:', href, e);
       return { html: '', css: '' };
     }
   }
