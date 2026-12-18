@@ -7,7 +7,7 @@ import { BookDB } from './db';
 import { splitHrefAnchor, buildChapterId, sliceHtmlByAnchor } from './epubSlice';
 import { buildOutlineChapters, type OutlineEntry } from './pdfOutline';
 import { createDestPageResolver, createPdfDestAdapter } from './pdfDest';
-import { isSameSplitFamily, looksLikeContinuationByContent } from './epubContinuation';
+import { isSameSplitFamily, looksLikeContinuationByContent, pickSectionHtml } from './epubContinuation';
 
 // 导入 worker URL（Vite 会自动处理为静态资源路径）
 // @ts-ignore
@@ -1143,7 +1143,7 @@ export class EPUBParser {
         try {
           const section = await this.book.section?.(resolved || href);
           if (section) {
-            const html = section.output ? section.output() : (section.textContent || '');
+            const html = this.sectionHtml(section) || (section.textContent || '');
             return await this.withContinuations(this.processHTML(html, resolved || href), resolved || href);
           }
         } catch (e) {
@@ -1158,22 +1158,13 @@ export class EPUBParser {
       // 图片/CSS 相对路径要按「章节真实所在的目录」解析，因此用解析后的 href 作为 base
       const baseHref = resolved || item.href || href;
 
-      // EPUB.js 的 item.contents 是 DocumentFragment，没有 innerHTML
-      // 必须使用 item.output() 获取完整 HTML 字符串
-      const html = typeof item.output === 'function' ? item.output() : '';
-      if (!html) {
-        // fallback: 尝试序列化 DocumentFragment
-        try {
-          const frag = item.contents;
-          if (frag) {
-            const serializer = new XMLSerializer();
-            return this.processHTML(serializer.serializeToString(frag), baseHref);
-          }
-        } catch {
-          // ignore
-        }
-        return { html: '', css: '' };
-      }
+      // ⚠️ 4.4.37 修复：epubjs 0.3.93 里 Section.output 是**字符串**属性（render() 后才赋值），
+      // 不是函数；原写法 `typeof item.output === 'function' ? item.output() : ''` 恒返回 ''，
+      // 实际内容一直走 XMLSerializer 兜底分支 —— 该分支早退，曾导致续篇合并（withContinuations）
+      // 完全不生效（表现：目录只剩 13 章但章节里还是只有标题页）。
+      // 现在统一用 sectionHtml() 取 HTML，两条路径都过 withContinuations。
+      const html = this.sectionHtml(item);
+      if (!html) return { html: '', css: '' };
 
       // 4.4.18：同一份 shard 内有多章时，只取 [本锚点, 下一锚点) 这一段，
       // 否则每条目录都会渲染整篇 shard（表现为「多条指向同一章」）。
@@ -1232,13 +1223,25 @@ export class EPUBParser {
       }
       if (!item) return { html: '', css: '' };
       await item.load(this.book.load.bind(this.book));
-      const html = typeof item.output === 'function' ? item.output() : '';
+      const html = this.sectionHtml(item);
       if (!html) return { html: '', css: '' };
       return this.processHTML(html, resolved || item.href || href);
     } catch (e) {
       console.warn('[EPUB] 续篇文档加载失败:', href, e);
       return { html: '', css: '' };
     }
+  }
+
+  /**
+   * 取已 load 的 epubjs Section 的原始 HTML 字符串。
+   * 兼容两种 epubjs：`output` 可能是字符串（0.3.93，需 render 后赋值）或函数；
+   * 都取不到时回退序列化 `item.contents`（0.3.93 里是 documentElement）。
+   */
+  private sectionHtml(item: any): string {
+    return pickSectionHtml(item, () => {
+      const frag = item?.contents;
+      return frag ? new XMLSerializer().serializeToString(frag) : '';
+    });
   }
 
   /**

@@ -5,6 +5,7 @@ import {
   extractHtmlTitle,
   hasOwnHeading,
   looksLikeContinuationByContent,
+  pickSectionHtml,
 } from './epubContinuation';
 
 describe('isSameSplitFamily — 拆卷命名', () => {
@@ -128,5 +129,40 @@ describe('整本书模拟：The White Tiger（calibre 拆卷 EPUB）', () => {
     expect(continuations).toHaveLength(9);
     expect(continuations.filter(h => h.endsWith('_split_001.html'))).toHaveLength(8);
     expect(continuations.some(h => h.endsWith('_hlf.html'))).toBe(true);
+  });
+});
+
+describe('pickSectionHtml — epubjs Section.output 形态兼容（4.4.37 回归）', () => {
+  it('output 为字符串（0.3.93 实际形态）直接返回', () => {
+    expect(pickSectionHtml({ output: '<p>正文</p>' }, () => 'fallback')).toBe('<p>正文</p>');
+  });
+
+  it('output 为函数时调用它', () => {
+    expect(pickSectionHtml({ output: () => '<p>正文</p>' }, () => 'fallback')).toBe('<p>正文</p>');
+  });
+
+  it('output 未赋值（undefined）时回退序列化 contents', () => {
+    const item: { output?: unknown; contents?: unknown } = { contents: {} };
+    expect(pickSectionHtml(item, () => '<html><body>正文</body></html>')).toBe(
+      '<html><body>正文</body></html>',
+    );
+  });
+
+  it('output 是空串 / 抛错时也回退', () => {
+    expect(pickSectionHtml({ output: '' }, () => 'fb')).toBe('fb');
+    expect(
+      pickSectionHtml(
+        { output: () => { throw new Error('boom'); } },
+        () => 'fb',
+      ),
+    ).toBe('fb');
+    expect(pickSectionHtml(null, () => 'x')).toBe('');
+  });
+
+  it('字符串 output 能避免旧写法 typeof===function 恒落空', () => {
+    const item = { output: '<p>内容</p>' };
+    // 旧写法 typeof item.output === 'function' ? item.output() : '' → ''
+    expect(typeof item.output === 'function' ? (item.output as any)() : '').toBe('');
+    expect(pickSectionHtml(item)).toBe('<p>内容</p>');
   });
 });

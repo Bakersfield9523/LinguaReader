@@ -64,3 +64,36 @@ export function looksLikeContinuationByContent(
   const prevTitle = extractHtmlTitle(prevHead);
   return !!prevTitle && prevTitle === docTitle;
 }
+
+/**
+ * 从已 load 的 epubjs Section 取原始 HTML。
+ *
+ * ⚠️ 4.4.37 血泪教训：epubjs 0.3.93 的 `Section.output` 是**字符串属性**（只有 render()
+ * 后才赋值），不是函数。旧代码 `typeof item.output === 'function' ? item.output() : ''`
+ * 恒为 ''，于是永远走 XMLSerializer 兜底——那个早退分支又没接续篇合并，结果就是
+ * 目录修好了但正文仍只有标题页。这里同时兼容「字符串 / 函数 / 都没有」三种形态。
+ *
+ * @param item             已 load 的 Section（含 output / contents）
+ * @param serializeContents 兜底序列化器（通常是 `new XMLSerializer().serializeToString(item.contents)`）
+ */
+export function pickSectionHtml(
+  item: { output?: unknown } | null | undefined,
+  serializeContents?: () => string,
+): string {
+  if (!item) return '';
+  try {
+    if (typeof item.output === 'function') {
+      const out = (item.output as () => unknown)();
+      if (typeof out === 'string' && out) return out;
+    } else if (typeof item.output === 'string' && item.output) {
+      return item.output;
+    }
+  } catch {
+    // fallthrough
+  }
+  try {
+    return serializeContents ? (serializeContents() || '') : '';
+  } catch {
+    return '';
+  }
+}
